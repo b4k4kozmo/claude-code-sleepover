@@ -1,6 +1,6 @@
 ---
-name: handoff
-description: Writes HANDOFF.md so a fresh Claude Code session, on this machine or another one, can pick up this job where it stopped. Use when the user types /handoff or says "hand this off", or when Sleepover says the conversation is getting full and the person agrees.
+name: {{CMD:handoff}}
+description: Writes HANDOFF.md so a fresh Claude Code session, on this machine or another one, can pick up this job where it stopped. Use when the user types /{{CMD:handoff}} or says "hand this off", or when Sleepover says the conversation is getting full and the person agrees.
 argument-hint: "[what the next session should focus on]"
 ---
 

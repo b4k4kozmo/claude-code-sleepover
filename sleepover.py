@@ -59,6 +59,8 @@ DEFAULT_CONFIG = {
     "run_max_usage_wait_hours": 5.5,
     # Your previous status line command, if you had one. Sleepover runs it for you.
     "chain_statusline": None,
+    # With your own status line, also show the usage numbers on a line under it.
+    "statusline_append_usage": False,
 }
 
 
@@ -229,14 +231,18 @@ def cmd_statusline():
 
     cfg = load_config()
     chain = cfg.get("chain_statusline")
+    u = current_usage(cfg)
     if chain:
         try:
             res = subprocess.run(chain, shell=True, input=raw, capture_output=True, text=True, timeout=10)
             sys.stdout.write(res.stdout)
+            if cfg.get("statusline_append_usage"):
+                if res.stdout and not res.stdout.endswith("\n"):
+                    sys.stdout.write("\n")
+                print("5h %s · week %s" % (fmt_pct(u["five_hour"]), fmt_pct(u["seven_day"])))
             return 0
         except (OSError, subprocess.SubprocessError):
             pass
-    u = current_usage(cfg)
     parts = ["5h " + fmt_pct(u["five_hour"]), "week " + fmt_pct(u["seven_day"])]
     project = find_project(data.get("workspace", {}).get("project_dir") or data.get("cwd"))
     if away_info(project, cfg)[0]:
@@ -324,8 +330,8 @@ def cmd_hook_pretool():
             "additionalContext": (
                 "This conversation is %d%% full, so every step now re-reads a lot of history. "
                 "Unless the job is nearly done, mention once to the person that at the next safe "
-                "point they can type /handoff to continue in a fresh session, which is cheaper."
-                % round(float(ctx["percent"]))),
+                "point they can type /%s to continue in a fresh session, which is cheaper."
+                % (round(float(ctx["percent"])), command_names(cfg)["handoff"])),
         }})
 
     return 0
@@ -511,6 +517,7 @@ def cmd_run(args):
 # ---------------------------------------------------------------- sync (several machines)
 
 OWN_SKILLS = ("sleepover", "handoff", "devices")   # installed per machine, never synced
+OUR_MARKER = ".sleepover-installed"
 SYNC_DIRS = ("skills", "agents", "commands")
 SYNC_README = """# Shared Claude Code setup
 
@@ -533,8 +540,10 @@ def sync_items(folder):
         if not os.path.isdir(base):
             continue
         for name in sorted(os.listdir(base)):
-            if name.startswith(".") or (d == "skills" and name in OWN_SKILLS):
+            if name.startswith("."):
                 continue
+            if d == "skills" and os.path.isfile(os.path.join(base, name, OUR_MARKER)):
+                continue  # this kit's own commands hold paths for one machine
             items.append((d + "/" + name, os.path.isdir(os.path.join(base, name))))
     return items
 
@@ -600,23 +609,41 @@ def sync_apply(folder, dry_run=False, quiet=False):
     if not os.path.isdir(folder):
         raise SystemExit("sleepover: shared folder %s not found" % folder)
     say = (lambda *a: None) if quiet else print
-    if os.path.isdir(os.path.join(folder, ".git")) and shutil.which("git") and not dry_run:
-        has_remote = subprocess.run(["git", "-C", folder, "remote"], capture_output=True, text=True).stdout.strip()
-        if has_remote:
-            try:
-                r = subprocess.run(["git", "-C", folder, "pull", "--ff-only", "-q"],
-                                   capture_output=True, text=True, timeout=30)
-                if r.returncode != 0:
-                    lines = r.stderr.strip().splitlines() or ["unknown error"]
-                    say("sleepover: couldn't pull (%s); using the copy you have." % lines[-1])
-            except subprocess.TimeoutExpired:
-                say("sleepover: pull took too long; using the copy you have.")
+    is_git = os.path.isdir(os.path.join(folder, ".git")) and shutil.which("git")
+    has_remote = is_git and subprocess.run(["git", "-C", folder, "remote"], capture_output=True, text=True).stdout.strip()
+    if has_remote and dry_run:
+        try:
+            subprocess.run(["git", "-C", folder, "fetch", "-q"], capture_output=True, text=True, timeout=30)
+            waiting = subprocess.run(["git", "-C", folder, "rev-list", "--count", "HEAD..@{u}"],
+                                     capture_output=True, text=True).stdout.strip()
+            if waiting and waiting != "0":
+                files = subprocess.run(["git", "-C", folder, "diff", "--name-only", "HEAD", "@{u}"],
+                                       capture_output=True, text=True).stdout.split()
+                say("sleepover: %s change(s) waiting in the shared repository (%s). Run sync to get them."
+                    % (waiting, ", ".join(files) or "no file changes"))
+            elif waiting == "0":
+                say("sleepover: the shared folder has everything from the shared repository.")
+        except subprocess.TimeoutExpired:
+            say("sleepover: couldn't reach the shared repository to check for changes.")
+    if has_remote and not dry_run:
+        try:
+            r = subprocess.run(["git", "-C", folder, "pull", "--ff-only", "-q"],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode != 0:
+                lines = r.stderr.strip().splitlines() or ["unknown error"]
+                say("sleepover: couldn't pull (%s); using the copy you have." % lines[-1])
+        except subprocess.TimeoutExpired:
+            say("sleepover: pull took too long; using the copy you have.")
     dest_root = claude_home()
     stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     backup_root = os.path.join(kit_home(), "sync-backups", stamp)
     new, updated, kept = [], [], 0
+    skipped = []
     for rel, _is_dir in sync_items(folder):
         src = os.path.join(folder, rel)
+        if rel.startswith("skills/") and os.path.isfile(os.path.join(dest_root, rel, OUR_MARKER)):
+            skipped.append(rel)
+            continue
         for sub in files_under(src):
             a = os.path.join(src, sub) if sub else src
             relfile = os.path.join(rel, sub) if sub else rel
@@ -640,6 +667,8 @@ def sync_apply(folder, dry_run=False, quiet=False):
         say("  + " + x)
     for x in updated:
         say("  ~ " + x)
+    for x in skipped:
+        say("  skipped %s: a Sleepover command uses that name here. Run the install again and it moves aside." % x)
     if updated and not dry_run:
         say("  your old copies of updated files are in " + backup_root)
     return 0
@@ -705,6 +734,68 @@ def statusline_command():
     return '"%s" "%s" statusline' % (py_cmd(), script)
 
 
+SKILL_MARKER = ".sleepover-installed"
+
+
+def file_hash(path):
+    import hashlib
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def is_our_skill_dir(path):
+    return os.path.isfile(os.path.join(path, SKILL_MARKER))
+
+
+def is_older_install(path):
+    """A command from a Sleepover version before the marker file: it names this kit's script."""
+    try:
+        with open(os.path.join(path, "SKILL.md"), "r", encoding="utf-8") as f:
+            text = f.read()
+    except OSError:
+        return False
+    script = os.path.join(kit_home(), "sleepover.py").replace("\\", "/")
+    return script in text and set(os.listdir(path)) == {"SKILL.md"}
+
+
+def plan_skills(skills_root):
+    """{base name: folder name}. Never takes a folder that holds someone else's skill."""
+    plan, skipped = {}, []
+    for base in OWN_SKILLS:
+        options = [base, "sleepover-" + base] if base != "sleepover" else ["sleepover", "sleepover-kit"]
+        for name in options:
+            path = os.path.join(skills_root, name)
+            if not os.path.exists(path) or is_our_skill_dir(path) or is_older_install(path):
+                plan[base] = name
+                break
+        else:
+            skipped.append(base)
+    return plan, skipped
+
+
+def command_names(cfg=None):
+    cfg = cfg or load_config()
+    names = dict((b, b) for b in OWN_SKILLS)
+    names.update(cfg.get("installed_skills") or {})
+    return names
+
+
+def fill_skill(text, run_line, names):
+    text = text.replace("{{SLEEPOVER}}", run_line)
+    for base, name in names.items():
+        text = text.replace("{{CMD:%s}}" % base, name)
+    return text
+
+
+def backups_home():
+    """A folder people can find, outside the hidden ~/.claude."""
+    stamp = _dt.datetime.now().strftime("%Y-%m-%d-%H%M%S")
+    return os.path.join(os.path.expanduser("~"), "sleepover-backups", stamp)
+
+
 def cmd_install(dry_run=False, assume_yes=False, auto_mode=False):
     home = kit_home()
     settings_file = os.path.join(claude_home(), "settings.json")
@@ -716,19 +807,27 @@ def cmd_install(dry_run=False, assume_yes=False, auto_mode=False):
         except ValueError:
             raise SystemExit("sleepover: %s isn't valid JSON; fix it first. Nothing was changed." % settings_file)
     cfg = load_config()
+    first_install = not os.path.exists(config_path())
+    if first_install:
+        cfg["settings_existed"] = os.path.exists(settings_file)
 
-    old_sl = (settings.get("statusLine") or {}).get("command")
-    if old_sl and "sleepover.py" not in old_sl:
-        cfg["chain_statusline"] = old_sl
+    old_sl_obj = settings.get("statusLine")
+    if old_sl_obj and "sleepover.py" not in (old_sl_obj.get("command") or ""):
+        cfg["chain_statusline"] = old_sl_obj.get("command")
+        cfg["statusline_was"] = old_sl_obj
+    elif first_install:
+        cfg["statusline_was"] = None
 
     new = strip_ours(json.loads(json.dumps(settings)))
     hooks = new.setdefault("hooks", {})
     hooks.setdefault("PreToolUse", []).append({"hooks": [our_hook("hook-pretool")]})
     hooks.setdefault("SessionStart", []).append({"matcher": "startup|resume|compact",
                                                   "hooks": [our_hook("hook-session")]})
-    sl = dict(new.get("statusLine") or {})
-    sl.update({"type": "command", "command": statusline_command()})
-    sl.setdefault("refreshInterval", 60)
+    sl = {"type": "command", "command": statusline_command(), "refreshInterval": 60}
+    was = cfg.get("statusline_was") or {}
+    for key in ("padding", "hideVimModeIndicator", "refreshInterval"):
+        if key in was:
+            sl[key] = was[key]
     new["statusLine"] = sl
     old_mode = (settings.get("permissions") or {}).get("defaultMode")
     if auto_mode and old_mode != "auto":
@@ -737,15 +836,21 @@ def cmd_install(dry_run=False, assume_yes=False, auto_mode=False):
             cfg["auto_mode_was"] = old_mode
 
     skills_root = os.path.join(claude_home(), "skills")
+    plan, skipped = plan_skills(skills_root)
+    about = {"sleepover": "on | off | status (only when you type it)",
+             "handoff": "write HANDOFF.md for a fresh session",
+             "devices": "set up Claude Code on more machines (only when you type it)"}
     print("sleepover will write these files (nothing outside them):")
     print("  " + home + "/   this script, the rules and the templates, your settings")
-    print("  " + skills_root + "/sleepover/SKILL.md   /sleepover on|off|status (only when you type it)")
-    print("  " + skills_root + "/handoff/SKILL.md     /handoff: write HANDOFF.md for a fresh session")
-    print("  " + skills_root + "/devices/SKILL.md     /devices: set up Claude Code on more machines (only when you type it)")
+    for base, name in plan.items():
+        note = "" if name == base else "   (you already have a /%s skill, so this one is /%s)" % (base, name)
+        print("  %s/%s/   /%s: %s%s" % (skills_root, name, name, about[base], note))
+    for base in skipped:
+        print("  (skipping /%s: you already have skills with that name and the backup name)" % base)
     print("  " + settings_file + "   adds 2 hooks and the status line; a backup is kept")
     if auto_mode and old_mode != "auto":
         print("  ...and sets permissions.defaultMode to \"auto\" in that file (was %s)" % (old_mode or "not set"))
-    print("Undo it all with: sleepover.py uninstall")
+    print("Your own skills and files are never overwritten. Undo it all with: sleepover.py uninstall")
     if dry_run:
         print("\nsettings.json would become:")
         print(json.dumps(new, indent=2))
@@ -765,14 +870,25 @@ def cmd_install(dry_run=False, assume_yes=False, auto_mode=False):
     for name in os.listdir(src_t):
         shutil.copy2(os.path.join(src_t, name), os.path.join(home, "templates", name))
     shutil.copy2(os.path.join(src_t, "RULES.md"), os.path.join(home, "RULES.md"))
+
+    # Folders a previous install made under a different name go first.
+    for base, name in (cfg.get("installed_skills") or {}).items():
+        old = os.path.join(skills_root, name)
+        if plan.get(base) != name and is_our_skill_dir(old):
+            remove_our_skill(old, None)
+    names = dict((b, b) for b in OWN_SKILLS)
+    names.update(plan)
     run_line = '"%s" "%s"' % (py_cmd(), os.path.join(home, "sleepover.py").replace("\\", "/"))
-    for skill_name in OWN_SKILLS:
-        skill_dir = os.path.join(skills_root, skill_name)
+    for base, name in plan.items():
+        skill_dir = os.path.join(skills_root, name)
         os.makedirs(skill_dir, exist_ok=True)
-        with open(os.path.join(HERE, "skills", skill_name, "SKILL.md"), "r", encoding="utf-8") as f:
-            skill = f.read().replace("{{SLEEPOVER}}", run_line)
+        with open(os.path.join(HERE, "skills", base, "SKILL.md"), "r", encoding="utf-8") as f:
+            skill = fill_skill(f.read(), run_line, names)
         with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as f:
             f.write(skill)
+        with open(os.path.join(skill_dir, SKILL_MARKER), "w", encoding="utf-8") as f:
+            json.dump({"sha256": file_hash(os.path.join(skill_dir, "SKILL.md"))}, f)
+    cfg["installed_skills"] = plan
     write_json(config_path(), cfg)
 
     if os.path.exists(settings_file):
@@ -782,24 +898,45 @@ def cmd_install(dry_run=False, assume_yes=False, auto_mode=False):
     write_json(settings_file, new)
     print("sleepover: installed.")
     print("  hooks + status line -> " + settings_file)
-    print("  /sleepover, /handoff, /devices -> " + skills_root)
-    print("  settings            -> " + config_path())
+    print("  commands -> " + ", ".join("/" + n for n in plan.values()))
+    print("  settings -> " + config_path())
     if cfg.get("chain_statusline"):
-        print("  your old status line still shows; sleepover reads the usage numbers first.")
-    print("Restart Claude Code, then in a project type: /sleepover on")
+        print("  your own status line still shows. To add the usage numbers under it, set")
+        print('  "statusline_append_usage": true in ' + config_path())
+    print("Restart Claude Code, then in a project type: /%s on" % names["sleepover"])
     return 0
+
+
+def remove_our_skill(path, backup_dir):
+    """Delete a skill folder this kit wrote. If someone edited it, move it to backup_dir instead."""
+    marker = read_json(os.path.join(path, SKILL_MARKER), {}) or {}
+    untouched = marker.get("sha256") and marker.get("sha256") == file_hash(os.path.join(path, "SKILL.md"))
+    extra = [f for f in os.listdir(path) if f not in ("SKILL.md", SKILL_MARKER)]
+    if untouched and not extra:
+        shutil.rmtree(path, ignore_errors=True)
+        return None
+    if backup_dir is None:
+        return None
+    dest = os.path.join(backup_dir, "skills", os.path.basename(path))
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.move(path, dest)
+    return dest
 
 
 def cmd_uninstall():
     settings_file = os.path.join(claude_home(), "settings.json")
     settings = read_json(settings_file, {}) or {}
     cfg = load_config()
+    backup_dir = backups_home()
+    kept = []
+
     strip_ours(settings)
     sl = settings.get("statusLine") or {}
     if "sleepover.py" in (sl.get("command") or ""):
-        if cfg.get("chain_statusline"):
-            sl["command"] = cfg["chain_statusline"]
-            settings["statusLine"] = sl
+        if cfg.get("statusline_was"):
+            settings["statusLine"] = cfg["statusline_was"]
+        elif cfg.get("chain_statusline"):
+            settings["statusLine"] = {"type": "command", "command": cfg["chain_statusline"]}
         else:
             del settings["statusLine"]
     if "auto_mode_was" in cfg and (settings.get("permissions") or {}).get("defaultMode") == "auto":
@@ -810,11 +947,33 @@ def cmd_uninstall():
         else:
             settings["permissions"]["defaultMode"] = cfg["auto_mode_was"]
     if os.path.exists(settings_file):
-        write_json(settings_file, settings)
-    for skill_name in OWN_SKILLS:
-        shutil.rmtree(os.path.join(claude_home(), "skills", skill_name), ignore_errors=True)
+        if not settings and cfg.get("settings_existed") is False:
+            os.remove(settings_file)
+        else:
+            write_json(settings_file, settings)
+
+    skills_root = os.path.join(claude_home(), "skills")
+    names = set((cfg.get("installed_skills") or {}).values())
+    names.update(n for b in OWN_SKILLS for n in (b, "sleepover-" + b, "sleepover-kit"))
+    for name in sorted(names):
+        path = os.path.join(skills_root, name)
+        if is_our_skill_dir(path):
+            moved = remove_our_skill(path, backup_dir)
+            if moved:
+                kept.append("your edited /%s skill" % name)
+
+    def keep(src, label):
+        if os.path.exists(src):
+            os.makedirs(backup_dir, exist_ok=True)
+            shutil.move(src, os.path.join(backup_dir, os.path.basename(src)))
+            kept.append(label)
+    keep(os.path.join(kit_home(), "sync-backups"), "files sync replaced")
+    keep(settings_file + ".before-sleepover", "settings.json from before the install")
     shutil.rmtree(kit_home(), ignore_errors=True)
+
     print("sleepover: removed. Project files (NEEDS-YOU.md, DECISIONS.md, the CLAUDE.md block) are yours to keep.")
+    if kept:
+        print("  kept in %s: %s" % (backup_dir, ", ".join(kept)))
     return 0
 
 

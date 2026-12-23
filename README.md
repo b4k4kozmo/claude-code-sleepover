@@ -24,7 +24,7 @@ You install it once per machine. After that, in any project you type `/sleepover
 | **Parked questions** | While you're away, Claude can't stop and wait on a question. It writes the question to `NEEDS-YOU.md` with the option it went with and how to undo it, then keeps working. |
 | **Overnight rules** | A short set of rules Claude gets whenever you're away, even after it compacts its memory: what "done" means, stay reversible (branches, no deploys, no messages, no spending), don't loop on a stuck problem, never weaken a test, leave a trail. |
 | **Decisions log** | `DECISIONS.md`, where each settled choice gets an entry and a change names the entry it replaces. A short block in `CLAUDE.md` tells every session to read it before changing course, so old rules stop fighting new ones. |
-| **Usage in your status line** | Shows `5h 23% · week 41%` at the bottom of Claude Code. If you already have a status line, yours keeps showing. |
+| **Usage in your status line** | Shows `5h 23% · week 41%` at the bottom of Claude Code. If you already have a status line, yours keeps showing instead; see [Settings](#settings) to add the numbers under it. |
 | **`/handoff`** | Writes `HANDOFF.md` (goal, done, what's left, traps, questions, and a prompt to paste) and pushes the branch, so a fresh session on any machine picks up the job. Sleepover also mentions it once when a conversation passes 60% full. |
 | **`/devices` and `sync`** | One private repository holds your CLAUDE.md, skills, agents and commands; `sync` copies it onto each machine. `/devices` walks you through that and through running Remote Control in auto mode on each machine. |
 
@@ -42,7 +42,7 @@ What Claude Code doesn't do on its own is stop **before** a limit, park question
 
 ## Install (once)
 
-You need Claude Code (a recent version) and Python 3. Nothing else.
+You need Claude Code and Python 3. Nothing else. It was tested with Claude Code 2.1.353; older versions may not pass usage numbers to the status line or may lack `/goal`, so update first if you're behind (`claude update`).
 
 ```
 git clone https://github.com/b4k4kozmo/claude-code-sleepover
@@ -55,7 +55,7 @@ On Windows use `py -3` or `python` in place of `python3`.
 Before it changes anything, the installer lists exactly what it will write and asks you to confirm:
 
 - `~/.claude/sleepover/`: the script, the rules, the templates and your settings
-- `~/.claude/skills/sleepover/`, `handoff/` and `devices/`: the three commands. `/sleepover` and `/devices` only run when you type them. `/handoff` also runs when you say "hand this off", or after you agree to a suggestion to start fresh.
+- `~/.claude/skills/sleepover/`, `handoff/` and `devices/`: the three commands. `/sleepover` and `/devices` only run when you type them. `/handoff` also runs when you say "hand this off", or after you agree to a suggestion to start fresh. If you already have a skill with one of those names, yours is left alone and Sleepover's goes in as `/sleepover-handoff`, `/sleepover-devices` or `/sleepover-kit`; the installer tells you which.
 - `~/.claude/settings.json`: two hooks and the status line are added. Your other settings and hooks stay, and a backup is saved next to it as `settings.json.before-sleepover`.
 
 Run `python3 sleepover.py install --dry-run` to see the new settings without writing anything. Add `--auto-mode` if you also want new sessions on this machine to start in auto mode by default (it's shown and asked like the rest, and uninstall puts your old setting back). Restart Claude Code afterward. You can delete the cloned folder once it's installed.
@@ -111,7 +111,12 @@ That copies your CLAUDE.md, skills, agents and commands into `~/claude-setup`. L
 python3 ~/.claude/sleepover/sleepover.py sync ~/claude-setup
 ```
 
-After a change, push it from any machine and run `sync` on the others (or set `"sync_on_start": true` in the settings so it happens when a session starts). `sync` never deletes anything, keeps a backup of every file it replaces, and never touches `settings.json`, sign-ins or history, which stay per machine.
+Things to know about `sync`:
+
+- **It goes one way:** from the shared folder into `~/.claude`. Make changes in the shared folder, commit and push, then run `sync` on each machine (or set `"sync_on_start": true` in the settings so it happens when a session starts). An edit made straight in `~/.claude` gets replaced at the next sync.
+- **It replaces whole files.** Your CLAUDE.md on a machine becomes the shared one, not a mix of both. The file it replaced is kept in `~/.claude/sleepover/sync-backups/`, and moved to `~/sleepover-backups/` if you uninstall.
+- **It never deletes anything,** and never touches `settings.json`, sign-ins or history, which stay per machine.
+- **It skips Sleepover's own commands.** They hold paths for one machine, so each machine gets them from its own install. `sync --dry-run` shows what would change and whether the shared repository has changes you haven't pulled yet.
 
 **2. Let each machine take jobs.** On each machine, in the folder you work in:
 
@@ -140,6 +145,7 @@ Edit `~/.claude/sleepover/config.json`:
 | `handoff_hint_percent` | `60` | When a conversation you're in passes this much of its context, Claude mentions `/handoff` once. `null` turns it off. |
 | `sync_folder` | `null` | Your shared setup folder. Set by `sync init` or `sync <folder>`. |
 | `sync_on_start` | `false` | Pull and copy the shared setup each time a session starts. |
+| `statusline_append_usage` | `false` | If you had your own status line, Sleepover runs yours and shows only its output. Set this to `true` to add a `5h 23% · week 41%` line under it. |
 | `run_max_usage_wait_hours` | `5.5` | How long `sleepover run` waits for a limit to reset before it gives up. |
 
 ## What it can't do
@@ -157,14 +163,16 @@ Edit `~/.claude/sleepover/config.json`:
 python3 ~/.claude/sleepover/sleepover.py uninstall
 ```
 
-This removes the hooks, the three commands and `~/.claude/sleepover/`, and puts your old status line (and your old default mode, if you used `--auto-mode`) back. Files `sync` copied into `~/.claude` stay; they're your own. `NEEDS-YOU.md`, `DECISIONS.md` and the block in `CLAUDE.md` stay in your projects; delete them if you don't want them.
+This removes the hooks, Sleepover's own commands and `~/.claude/sleepover/`, and puts your settings back the way they were: your old status line, your old default mode if you used `--auto-mode`, and no `settings.json` at all if you didn't have one.
+
+It never deletes anything of yours. A Sleepover command you edited, the files `sync` replaced, and the `settings.json` from before the install are moved to `~/sleepover-backups/<date>/`, and it tells you what it kept. Files `sync` copied into `~/.claude` stay; they're your own. `NEEDS-YOU.md`, `DECISIONS.md` and the block in `CLAUDE.md` stay in your projects; delete them if you don't want them.
 
 ## What's in here
 
 | Path | What it is |
 |---|---|
 | `sleepover.py` | Everything: install, uninstall, the `/sleepover` switches, the status line, both hooks, `run` and `sync`. Python standard library only. |
-| `skills/` | The `/sleepover`, `/handoff` and `/devices` commands that get installed. |
+| `skills/` | The `/sleepover`, `/handoff` and `/devices` commands that get installed. Each installed copy holds a `.sleepover-installed` file, which is how uninstall knows what it may remove. |
 | `templates/RULES.md` | The overnight rules Claude gets while you're away. Edit the installed copy in `~/.claude/sleepover/` to make them yours. |
 | `templates/NEEDS-YOU.md`, `templates/DECISIONS.md` | Starting files for each project. |
 | `templates/CLAUDE-block.md` | The short block added to a project's `CLAUDE.md`. |

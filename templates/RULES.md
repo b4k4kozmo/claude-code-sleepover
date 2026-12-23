@@ -8,5 +8,5 @@ These apply until they come back. They're short on purpose: follow all of them.
 4. **Don't loop.** If the same problem survives three real attempts, write what you tried and what you'd try next under Blocked, then move on to the next piece.
 5. **Don't cheat the check.** Never skip, delete or loosen a test or check to make it pass.
 6. **Limits aren't your call.** Don't rush or stop early because usage looks high. Claude Code waits for a 5-hour reset and continues; sleepover decides when to stop for the week. If you're told usage is near the stop line, finish the current step, update NEEDS-YOU.md and commit.
-7. **Respect past decisions.** Read DECISIONS.md before changing an approach. If you must change one, add a new entry that names the one it replaces. Never edit old entries.
+7. **Log your calls.** When you make a choice the person would want to know about later (a library, a design, a tradeoff, a default you picked for a parked question), add an entry to DECISIONS.md with why. Read DECISIONS.md before changing an approach; if you must change one, add a new entry that names the one it replaces. Never edit old entries.
 8. **Leave a trail.** Before you finish, or whenever you've done a chunk, update Done and Still to do in NEEDS-YOU.md so the person, or the next session, can pick up in a minute.

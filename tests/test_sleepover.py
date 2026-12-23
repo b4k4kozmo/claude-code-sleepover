@@ -136,6 +136,62 @@ class TestInstall(Base):
         for name in ("sleepover", "handoff", "devices"):
             self.assertFalse(os.path.exists(os.path.join(self.claude, "skills", name)))
 
+    def test_never_overwrites_a_users_skill_with_the_same_name(self):
+        mine = os.path.join(self.claude, "skills", "handoff")
+        os.makedirs(mine)
+        with open(os.path.join(mine, "SKILL.md"), "w") as f:
+            f.write("my handoff")
+        r = self.run_cmd("install", "--yes")
+        self.assertIn("sleepover-handoff", r.stdout)
+        self.assertEqual(read(os.path.join(mine, "SKILL.md")), "my handoff")
+        ours = read(os.path.join(self.claude, "skills", "sleepover-handoff", "SKILL.md"))
+        self.assertIn("name: sleepover-handoff", ours)
+        devices = read(os.path.join(self.claude, "skills", "devices", "SKILL.md"))
+        self.assertIn("/sleepover-handoff", devices)
+        self.assertNotIn("{{CMD", devices)
+        self.run_cmd("install", "--yes")
+        self.run_cmd("uninstall")
+        self.assertEqual(read(os.path.join(mine, "SKILL.md")), "my handoff")
+        self.assertFalse(os.path.exists(os.path.join(self.claude, "skills", "sleepover-handoff")))
+
+    def test_upgrade_from_a_version_without_markers_reuses_the_folder(self):
+        old = os.path.join(self.claude, "skills", "sleepover")
+        os.makedirs(old)
+        with open(os.path.join(old, "SKILL.md"), "w") as f:
+            f.write('run "%s/.claude/sleepover/sleepover.py" on' % self.home)
+        r = self.run_cmd("install", "--yes")
+        self.assertNotIn("sleepover-kit", r.stdout)
+        self.assertTrue(os.path.exists(os.path.join(old, ".sleepover-installed")))
+
+    def test_uninstall_keeps_a_kit_skill_you_edited(self):
+        self.run_cmd("install", "--yes")
+        path = os.path.join(self.claude, "skills", "sleepover", "SKILL.md")
+        with open(path, "a") as f:
+            f.write("\nmy own extra rule\n")
+        r = self.run_cmd("uninstall")
+        self.assertIn("edited", r.stdout)
+        root = os.path.join(self.home, "sleepover-backups")
+        stamp = os.listdir(root)[0]
+        self.assertIn("my own extra rule", read(os.path.join(root, stamp, "skills", "sleepover", "SKILL.md")))
+
+    def test_uninstall_leaves_settings_exactly_as_before(self):
+        original = {"statusLine": {"type": "command", "command": "echo mine", "padding": 1}, "model": "opus"}
+        with open(os.path.join(self.claude, "settings.json"), "w") as f:
+            json.dump(original, f)
+        self.run_cmd("install", "--yes")
+        self.run_cmd("uninstall")
+        self.assertEqual(load(os.path.join(self.claude, "settings.json")), original)
+        self.assertFalse(os.path.exists(os.path.join(self.claude, "settings.json.before-sleepover")))
+        root = os.path.join(self.home, "sleepover-backups")
+        stamp = os.listdir(root)[0]
+        self.assertTrue(os.path.exists(os.path.join(root, stamp, "settings.json.before-sleepover")))
+
+    def test_uninstall_removes_settings_file_it_created(self):
+        self.run_cmd("install", "--yes")
+        self.assertTrue(os.path.exists(os.path.join(self.claude, "settings.json")))
+        self.run_cmd("uninstall")
+        self.assertFalse(os.path.exists(os.path.join(self.claude, "settings.json")))
+
     def test_auto_mode_is_opt_in_and_undone_on_uninstall(self):
         with open(os.path.join(self.claude, "settings.json"), "w") as f:
             json.dump({"permissions": {"defaultMode": "acceptEdits", "allow": ["Bash(ls)"]}}, f)
@@ -176,6 +232,14 @@ class TestStatusLine(Base):
         r = self.run_cmd("statusline", stdin=json.dumps({"cwd": self.project}))
         self.assertEqual(r.returncode, 0)
         self.assertIn("week ?", r.stdout)
+
+    def test_can_add_usage_under_your_own_status_line(self):
+        os.makedirs(self.kit())
+        with open(self.kit("config.json"), "w") as f:
+            json.dump({"chain_statusline": "echo mine", "statusline_append_usage": True}, f)
+        payload = json.dumps({"rate_limits": {"seven_day": {"used_percentage": 50, "resets_at": 4102444800}}})
+        r = self.run_cmd("statusline", stdin=payload)
+        self.assertEqual(r.stdout.splitlines(), ["mine", "5h ? · week 50%"])
 
     def test_chains_previous_status_line(self):
         os.makedirs(self.kit())
@@ -305,6 +369,8 @@ class TestSync(Base):
         self.write(os.path.join(self.claude, "CLAUDE.md"), "be brief")
         self.write(os.path.join(self.claude, "skills", "deploy", "SKILL.md"), "deploy skill")
         self.write(os.path.join(self.claude, "skills", "sleepover", "SKILL.md"), "machine path")
+        self.write(os.path.join(self.claude, "skills", "sleepover", ".sleepover-installed"), "{}")
+        self.write(os.path.join(self.claude, "skills", "handoff", "SKILL.md"), "my own handoff")
         self.write(os.path.join(self.claude, "settings.json"), "{}")
         shared = os.path.join(self.tmp, "shared")
         r = self.run_cmd("sync", "init", shared)
@@ -312,6 +378,7 @@ class TestSync(Base):
         self.assertEqual(read(os.path.join(shared, "CLAUDE.md")), "be brief")
         self.assertTrue(os.path.exists(os.path.join(shared, "skills", "deploy", "SKILL.md")))
         self.assertFalse(os.path.exists(os.path.join(shared, "skills", "sleepover")))
+        self.assertEqual(read(os.path.join(shared, "skills", "handoff", "SKILL.md")), "my own handoff")
         self.assertFalse(os.path.exists(os.path.join(shared, "settings.json")))
         self.assertEqual(load(self.kit("config.json"))["sync_folder"], shared)
 
@@ -326,6 +393,8 @@ class TestSync(Base):
         self.write(os.path.join(shared, "CLAUDE.md"), "new rules")
         self.write(os.path.join(shared, "skills", "deploy", "SKILL.md"), "v2")
         self.write(os.path.join(shared, "skills", "handoff", "SKILL.md"), "should be skipped")
+        self.write(os.path.join(self.claude, "skills", "handoff", "SKILL.md"), "installed by the kit")
+        self.write(os.path.join(self.claude, "skills", "handoff", ".sleepover-installed"), "{}")
         self.write(os.path.join(self.claude, "CLAUDE.md"), "old rules")
         self.write(os.path.join(self.claude, "skills", "mine", "SKILL.md"), "keep me")
         self.write(os.path.join(self.claude, "settings.json"), '{"model": "x"}')
@@ -337,13 +406,53 @@ class TestSync(Base):
         self.assertEqual(read(os.path.join(self.claude, "CLAUDE.md")), "new rules")
         self.assertEqual(read(os.path.join(self.claude, "skills", "deploy", "SKILL.md")), "v2")
         self.assertEqual(read(os.path.join(self.claude, "skills", "mine", "SKILL.md")), "keep me")
-        self.assertFalse(os.path.exists(os.path.join(self.claude, "skills", "handoff")))
+        self.assertEqual(read(os.path.join(self.claude, "skills", "handoff", "SKILL.md")), "installed by the kit")
+        self.assertIn("skipped skills/handoff", r.stdout)
         self.assertEqual(read(os.path.join(self.claude, "settings.json")), '{"model": "x"}')
         backups = self.kit("sync-backups")
         stamp = os.listdir(backups)[0]
         self.assertEqual(read(os.path.join(backups, stamp, "CLAUDE.md")), "old rules")
         again = self.run_cmd("sync")
         self.assertIn("0 new, 0 updated", again.stdout)
+
+    def test_dry_run_reports_changes_waiting_in_the_shared_repo(self):
+        git = lambda *a, cwd=None: subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t"] + list(a),
+                                                 cwd=cwd, capture_output=True, text=True, check=True)
+        remote = os.path.join(self.tmp, "remote.git")
+        git("init", "-q", "--bare", "-b", "main", remote)
+        first = os.path.join(self.tmp, "first")
+        git("clone", "-q", remote, first)
+        self.write(os.path.join(first, "CLAUDE.md"), "v1")
+        git("add", "-A", cwd=first)
+        git("commit", "-qm", "v1", cwd=first)
+        git("push", "-q", "origin", "HEAD:main", cwd=first)
+        second = os.path.join(self.tmp, "second")
+        git("clone", "-q", "-b", "main", remote, second)
+        self.run_cmd("sync", second)
+        self.write(os.path.join(first, "CLAUDE.md"), "v2")
+        git("commit", "-qam", "v2", cwd=first)
+        git("push", "-q", "origin", "HEAD:main", cwd=first)
+        r = self.run_cmd("sync", "--dry-run")
+        self.assertIn("1 change(s) waiting", r.stdout)
+        self.assertIn("CLAUDE.md", r.stdout)
+        self.assertEqual(read(os.path.join(self.claude, "CLAUDE.md")), "v1")
+        self.run_cmd("sync")
+        self.assertEqual(read(os.path.join(self.claude, "CLAUDE.md")), "v2")
+
+    def test_uninstall_keeps_sync_backups_somewhere_visible(self):
+        self.run_cmd("install", "--yes")
+        shared = os.path.join(self.tmp, "shared")
+        self.write(os.path.join(shared, "CLAUDE.md"), "shared rules")
+        self.write(os.path.join(self.claude, "CLAUDE.md"), "this machine's only copy")
+        self.run_cmd("sync", shared)
+        r = self.run_cmd("uninstall")
+        self.assertIn("sleepover-backups", r.stdout)
+        root = os.path.join(self.home, "sleepover-backups")
+        stamp = os.listdir(root)[0]
+        found = []
+        for dirpath, _dirs, files in os.walk(os.path.join(root, stamp)):
+            found += [read(os.path.join(dirpath, f)) for f in files if f == "CLAUDE.md"]
+        self.assertIn("this machine's only copy", found)
 
     def test_sync_on_start_runs_from_the_session_hook(self):
         shared = os.path.join(self.tmp, "shared")

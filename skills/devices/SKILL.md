@@ -1,11 +1,11 @@
 ---
-name: devices
+name: {{CMD:devices}}
 description: Sets up Claude Code to work across several of your machines, with one shared setup and Remote Control in auto mode.
 argument-hint: "[status | new machine | share setup]"
 disable-model-invocation: true
 ---
 
-The person typed `/devices $ARGUMENTS`. Help them run Claude Code on more than one machine. The Sleepover script is:
+The person typed `/{{CMD:devices}} $ARGUMENTS`. Help them run Claude Code on more than one machine. The Sleepover script is:
 
 ```
 {{SLEEPOVER}}
@@ -37,7 +37,7 @@ Optional: `install --auto-mode` with the Sleepover script also makes auto the de
 
 ## 3. Pass work between machines
 
-- One job per fresh session. When a job is done or the conversation is getting long, `/handoff` writes HANDOFF.md and pushes the branch; a new session on any machine starts from it.
+- One job per fresh session. When a job is done or the conversation is getting long, `/{{CMD:handoff}}` writes HANDOFF.md and pushes the branch; a new session on any machine starts from it.
 - Sessions on different machines can message each other when both run through Remote Control (`/list-agents` shows who's reachable). A message is plain text, so use it for short updates; use HANDOFF.md and git for the work itself.
 
 ## 4. One prompt for a new machine
