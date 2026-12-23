@@ -9,6 +9,8 @@ One file, standard library only. Subcommands:
   init               add DECISIONS.md, NEEDS-YOU.md and a short CLAUDE.md block here
   on | off | status  switch "away" mode for the project you're in
   run "<done when>"  start an unattended `claude -p` run that waits out 5-hour limits
+  sync init <folder> start a shared config folder from this machine's ~/.claude
+  sync [--dry-run]   pull that folder and copy it into ~/.claude (other machines)
 
 Claude Code calls these itself once installed:
 
@@ -42,8 +44,16 @@ DEFAULT_CONFIG = {
     "five_hour_stop_percent": None,
     # Away mode switches itself off after this many hours, in case you forget.
     "away_hours": 16,
-    # Usage numbers older than this are treated as unknown.
-    "usage_max_age_minutes": 180,
+    # Usage numbers that haven't moved for this long count as unknown, and
+    # safe mode does nothing on unknown numbers.
+    "usage_max_age_minutes": 30,
+    # Once a conversation is this full, Claude is told once to hand off to a
+    # fresh session at the next safe point. null turns the hint off.
+    "handoff_hint_percent": 60,
+    # Shared config folder for several machines (set by `sync init` or `sync <folder>`).
+    "sync_folder": None,
+    # Pull and apply the shared config each time a session starts.
+    "sync_on_start": False,
     # How long `run` lets a request wait for a limit to reset (5.5 h = wait out
     # the 5-hour window, give up on a weekly limit that is days away).
     "run_max_usage_wait_hours": 5.5,
@@ -198,10 +208,22 @@ def cmd_statusline():
             saved[key] = {"used_percentage": win.get("used_percentage"), "resets_at": win.get("resets_at")}
     if saved:
         old = read_json(usage_path(), {}) or {}
-        old.update(saved)
-        old["saved_at"] = now()
+        changed = any(old.get(k) != v for k, v in saved.items())
+        # saved_at is when the numbers last moved. A status line that redraws
+        # on a timer re-sends the same old numbers, and that must not make
+        # them look fresh.
+        if changed or "saved_at" not in old:
+            old.update(saved)
+            old["saved_at"] = now()
+            try:
+                write_json(usage_path(), old)
+            except OSError:
+                pass
+    ctx = (data.get("context_window") or {}).get("used_percentage")
+    if ctx is not None and data.get("session_id"):
         try:
-            write_json(usage_path(), old)
+            write_json(os.path.join(state_dir(), data["session_id"] + ".context"),
+                       {"percent": ctx, "saved_at": now()})
         except OSError:
             pass
 
@@ -284,10 +306,32 @@ def cmd_hook_pretool():
                 "or skip that piece and work on something that doesn't depend on the answer."),
         }})
 
-    # 2. Safe mode: keep the reserve you asked for.
+    # 2. Safe mode: keep the reserve you asked for. It acts only on fresh numbers.
     mode = cfg.get("safe_mode", "away")
-    if mode == "off" or (mode == "away" and not away) or is_reserve():
-        return 0
+    if not (mode == "off" or (mode == "away" and not away) or is_reserve()):
+        out = safe_mode_check(cfg, project, session)
+        if out:
+            return emit(out)
+
+    # 3. A long conversation re-reads itself on every step: suggest a fresh session.
+    hint_at = cfg.get("handoff_hint_percent")
+    ctx = read_json(os.path.join(state_dir(), session + ".context")) if session else None
+    # Not while away: nobody would be there to start the fresh session.
+    if hint_at is not None and not away and ctx and now() - ctx.get("saved_at", 0) < 1800 \
+            and float(ctx.get("percent") or 0) >= float(hint_at) and once_per_session(session, "handoff"):
+        return emit({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": (
+                "This conversation is %d%% full, so every step now re-reads a lot of history. "
+                "Unless the job is nearly done, mention once to the person that at the next safe "
+                "point they can type /handoff to continue in a fresh session, which is cheaper."
+                % round(float(ctx["percent"]))),
+        }})
+
+    return 0
+
+
+def safe_mode_check(cfg, project, session):
     u = current_usage(cfg)
     week, five = u["seven_day"], u["five_hour"]
     stop_w = cfg.get("weekly_stop_percent")
@@ -304,7 +348,7 @@ def cmd_hook_pretool():
             stamp = _dt.datetime.now().strftime("%a %H:%M")
             note_in_needs_you(project, "%s: sleepover stopped this session because %s. "
                               "Start it with SLEEPOVER_RESERVE=1 to use the reserve." % (stamp, hit))
-        return emit({
+        return {
             "continue": False,
             "stopReason": "Sleepover safe mode: " + hit + ".",
             "hookSpecificOutput": {
@@ -312,18 +356,18 @@ def cmd_hook_pretool():
                 "permissionDecision": "deny",
                 "permissionDecisionReason": "Sleepover safe mode: " + hit + ".",
             },
-        })
+        }
 
     if week is not None and warn_w is not None and week >= float(warn_w):
         if once_per_session(session, "warned"):
-            return emit({"hookSpecificOutput": {
+            return {"hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "additionalContext": (
                     "Weekly usage is at %s. Sleepover will stop this session at %s%%. "
                     "Finish the step you are on, update Done and Still to do in NEEDS-YOU.md, "
                     "and commit, so the next run can pick up cleanly." % (fmt_pct(week), stop_w)),
-            }})
-    return 0
+            }}
+    return None
 
 
 def rules_text():
@@ -338,6 +382,11 @@ def rules_text():
 def cmd_hook_session():
     data, _ = read_stdin_json()
     cfg = load_config()
+    if cfg.get("sync_on_start") and cfg.get("sync_folder") and data.get("source") == "startup":
+        try:
+            sync_apply(cfg["sync_folder"], quiet=True)
+        except Exception:
+            pass
     project = find_project(data.get("cwd"))
     away, why = away_info(project, cfg)
     if not away:
@@ -459,6 +508,163 @@ def cmd_run(args):
         return subprocess.call(argv, cwd=project, env=env, stdout=out, stderr=subprocess.STDOUT)
 
 
+# ---------------------------------------------------------------- sync (several machines)
+
+OWN_SKILLS = ("sleepover", "handoff", "devices")   # installed per machine, never synced
+SYNC_DIRS = ("skills", "agents", "commands")
+SYNC_README = """# Shared Claude Code setup
+
+This folder holds the Claude Code setup you want on every machine: CLAUDE.md
+and your skills, agents and commands. Keep it in a PRIVATE git repository.
+
+- Change things here, commit and push.
+- On each machine: `sleepover.py sync` pulls and copies this into ~/.claude.
+- settings.json, sign-ins and history stay per machine and never come here.
+"""
+
+
+def sync_items(folder):
+    """(relative path, is_dir) for everything sync manages in `folder`."""
+    items = []
+    if os.path.isfile(os.path.join(folder, "CLAUDE.md")):
+        items.append(("CLAUDE.md", False))
+    for d in SYNC_DIRS:
+        base = os.path.join(folder, d)
+        if not os.path.isdir(base):
+            continue
+        for name in sorted(os.listdir(base)):
+            if name.startswith(".") or (d == "skills" and name in OWN_SKILLS):
+                continue
+            items.append((d + "/" + name, os.path.isdir(os.path.join(base, name))))
+    return items
+
+
+def files_under(path):
+    if os.path.isfile(path):
+        return [""]
+    out = []
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]
+        for f in files:
+            out.append(os.path.relpath(os.path.join(root, f), path))
+    return sorted(out)
+
+
+def same_file(a, b):
+    try:
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            return fa.read() == fb.read()
+    except OSError:
+        return False
+
+
+def sync_init(folder):
+    folder = os.path.abspath(os.path.expanduser(folder))
+    if os.path.isdir(folder) and os.listdir(folder):
+        if os.path.isdir(os.path.join(folder, ".git")):
+            cfg = load_config()
+            cfg["sync_folder"] = folder
+            write_json(config_path(), cfg)
+            print("sleepover: %s already has files; using it as your shared folder. Run: sleepover.py sync" % folder)
+            return 0
+        raise SystemExit("sleepover: %s isn't empty. Pick a new folder." % folder)
+    os.makedirs(folder, exist_ok=True)
+    src = claude_home()
+    copied = []
+    for rel, _is_dir in sync_items(src):
+        a, b = os.path.join(src, rel), os.path.join(folder, rel)
+        if os.path.isdir(a):
+            shutil.copytree(a, b, ignore=shutil.ignore_patterns(".*"))
+        else:
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            shutil.copy2(a, b)
+        copied.append(rel)
+    with open(os.path.join(folder, "README.md"), "w", encoding="utf-8") as f:
+        f.write(SYNC_README)
+    with open(os.path.join(folder, ".gitignore"), "w", encoding="utf-8") as f:
+        f.write(".DS_Store\n*.tmp\n")
+    if shutil.which("git"):
+        subprocess.run(["git", "init", "-q", folder], check=False)
+    cfg = load_config()
+    cfg["sync_folder"] = folder
+    write_json(config_path(), cfg)
+    print("sleepover: shared folder ready at " + folder)
+    print("  copied: " + (", ".join(copied) if copied else "nothing yet (no CLAUDE.md or skills found)"))
+    print("Next: commit it and push it to a PRIVATE repository, then on each other machine")
+    print("clone it and run: sleepover.py sync <that folder>")
+    return 0
+
+
+def sync_apply(folder, dry_run=False, quiet=False):
+    folder = os.path.abspath(os.path.expanduser(folder))
+    if not os.path.isdir(folder):
+        raise SystemExit("sleepover: shared folder %s not found" % folder)
+    say = (lambda *a: None) if quiet else print
+    if os.path.isdir(os.path.join(folder, ".git")) and shutil.which("git") and not dry_run:
+        has_remote = subprocess.run(["git", "-C", folder, "remote"], capture_output=True, text=True).stdout.strip()
+        if has_remote:
+            try:
+                r = subprocess.run(["git", "-C", folder, "pull", "--ff-only", "-q"],
+                                   capture_output=True, text=True, timeout=30)
+                if r.returncode != 0:
+                    lines = r.stderr.strip().splitlines() or ["unknown error"]
+                    say("sleepover: couldn't pull (%s); using the copy you have." % lines[-1])
+            except subprocess.TimeoutExpired:
+                say("sleepover: pull took too long; using the copy you have.")
+    dest_root = claude_home()
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup_root = os.path.join(kit_home(), "sync-backups", stamp)
+    new, updated, kept = [], [], 0
+    for rel, _is_dir in sync_items(folder):
+        src = os.path.join(folder, rel)
+        for sub in files_under(src):
+            a = os.path.join(src, sub) if sub else src
+            relfile = os.path.join(rel, sub) if sub else rel
+            b = os.path.join(dest_root, relfile)
+            if os.path.exists(b):
+                if same_file(a, b):
+                    kept += 1
+                    continue
+                updated.append(relfile)
+                if not dry_run:
+                    os.makedirs(os.path.dirname(os.path.join(backup_root, relfile)), exist_ok=True)
+                    shutil.copy2(b, os.path.join(backup_root, relfile))
+            else:
+                new.append(relfile)
+            if not dry_run:
+                os.makedirs(os.path.dirname(b), exist_ok=True)
+                shutil.copy2(a, b)
+    verb = "would change" if dry_run else "changed"
+    say("sleepover sync (%s): %d new, %d updated, %d already the same." % (verb, len(new), len(updated), kept))
+    for x in new:
+        say("  + " + x)
+    for x in updated:
+        say("  ~ " + x)
+    if updated and not dry_run:
+        say("  your old copies of updated files are in " + backup_root)
+    return 0
+
+
+def cmd_sync(args):
+    dry = "--dry-run" in args
+    args = [a for a in args if a != "--dry-run"]
+    if args[:1] == ["init"]:
+        if len(args) < 2:
+            raise SystemExit("usage: sleepover sync init <new folder>")
+        return sync_init(args[1])
+    cfg = load_config()
+    if args:
+        folder = os.path.abspath(os.path.expanduser(args[0]))
+        if not dry:
+            cfg["sync_folder"] = folder
+            write_json(config_path(), cfg)
+    else:
+        folder = cfg.get("sync_folder")
+        if not folder:
+            raise SystemExit("usage: sleepover sync <shared folder>   (or `sync init <folder>` on your first machine)")
+    return sync_apply(folder, dry_run=dry)
+
+
 # ---------------------------------------------------------------- install
 
 def py_cmd():
@@ -499,7 +705,7 @@ def statusline_command():
     return '"%s" "%s" statusline' % (py_cmd(), script)
 
 
-def cmd_install(dry_run=False, assume_yes=False):
+def cmd_install(dry_run=False, assume_yes=False, auto_mode=False):
     home = kit_home()
     settings_file = os.path.join(claude_home(), "settings.json")
     settings = {}
@@ -524,12 +730,21 @@ def cmd_install(dry_run=False, assume_yes=False):
     sl.update({"type": "command", "command": statusline_command()})
     sl.setdefault("refreshInterval", 60)
     new["statusLine"] = sl
+    old_mode = (settings.get("permissions") or {}).get("defaultMode")
+    if auto_mode and old_mode != "auto":
+        new.setdefault("permissions", {})["defaultMode"] = "auto"
+        if "auto_mode_was" not in cfg:
+            cfg["auto_mode_was"] = old_mode
 
-    skill_dir = os.path.join(claude_home(), "skills", NAME)
+    skills_root = os.path.join(claude_home(), "skills")
     print("sleepover will write these files (nothing outside them):")
-    print("  " + home + "/        this script, the rules and the templates, your settings")
-    print("  " + skill_dir + "/SKILL.md   the /sleepover command (runs only when you type it)")
+    print("  " + home + "/   this script, the rules and the templates, your settings")
+    print("  " + skills_root + "/sleepover/SKILL.md   /sleepover on|off|status (only when you type it)")
+    print("  " + skills_root + "/handoff/SKILL.md     /handoff: write HANDOFF.md for a fresh session")
+    print("  " + skills_root + "/devices/SKILL.md     /devices: set up Claude Code on more machines (only when you type it)")
     print("  " + settings_file + "   adds 2 hooks and the status line; a backup is kept")
+    if auto_mode and old_mode != "auto":
+        print("  ...and sets permissions.defaultMode to \"auto\" in that file (was %s)" % (old_mode or "not set"))
     print("Undo it all with: sleepover.py uninstall")
     if dry_run:
         print("\nsettings.json would become:")
@@ -550,11 +765,14 @@ def cmd_install(dry_run=False, assume_yes=False):
     for name in os.listdir(src_t):
         shutil.copy2(os.path.join(src_t, name), os.path.join(home, "templates", name))
     shutil.copy2(os.path.join(src_t, "RULES.md"), os.path.join(home, "RULES.md"))
-    os.makedirs(skill_dir, exist_ok=True)
-    with open(os.path.join(HERE, "skill", "SKILL.md"), "r", encoding="utf-8") as f:
-        skill = f.read().replace("{{SLEEPOVER}}", '"%s" "%s"' % (py_cmd(), os.path.join(home, "sleepover.py").replace("\\", "/")))
-    with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as f:
-        f.write(skill)
+    run_line = '"%s" "%s"' % (py_cmd(), os.path.join(home, "sleepover.py").replace("\\", "/"))
+    for skill_name in OWN_SKILLS:
+        skill_dir = os.path.join(skills_root, skill_name)
+        os.makedirs(skill_dir, exist_ok=True)
+        with open(os.path.join(HERE, "skills", skill_name, "SKILL.md"), "r", encoding="utf-8") as f:
+            skill = f.read().replace("{{SLEEPOVER}}", run_line)
+        with open(os.path.join(skill_dir, "SKILL.md"), "w", encoding="utf-8") as f:
+            f.write(skill)
     write_json(config_path(), cfg)
 
     if os.path.exists(settings_file):
@@ -564,7 +782,7 @@ def cmd_install(dry_run=False, assume_yes=False):
     write_json(settings_file, new)
     print("sleepover: installed.")
     print("  hooks + status line -> " + settings_file)
-    print("  /sleepover skill    -> " + skill_dir)
+    print("  /sleepover, /handoff, /devices -> " + skills_root)
     print("  settings            -> " + config_path())
     if cfg.get("chain_statusline"):
         print("  your old status line still shows; sleepover reads the usage numbers first.")
@@ -584,9 +802,17 @@ def cmd_uninstall():
             settings["statusLine"] = sl
         else:
             del settings["statusLine"]
+    if "auto_mode_was" in cfg and (settings.get("permissions") or {}).get("defaultMode") == "auto":
+        if cfg["auto_mode_was"] is None:
+            del settings["permissions"]["defaultMode"]
+            if not settings["permissions"]:
+                del settings["permissions"]
+        else:
+            settings["permissions"]["defaultMode"] = cfg["auto_mode_was"]
     if os.path.exists(settings_file):
         write_json(settings_file, settings)
-    shutil.rmtree(os.path.join(claude_home(), "skills", NAME), ignore_errors=True)
+    for skill_name in OWN_SKILLS:
+        shutil.rmtree(os.path.join(claude_home(), "skills", skill_name), ignore_errors=True)
     shutil.rmtree(kit_home(), ignore_errors=True)
     print("sleepover: removed. Project files (NEEDS-YOU.md, DECISIONS.md, the CLAUDE.md block) are yours to keep.")
     return 0
@@ -608,7 +834,9 @@ def main(argv):
         "off": cmd_off,
         "status": cmd_status,
         "uninstall": cmd_uninstall,
-        "install": lambda: cmd_install(dry_run="--dry-run" in rest, assume_yes="--yes" in rest),
+        "install": lambda: cmd_install(dry_run="--dry-run" in rest, assume_yes="--yes" in rest,
+                                       auto_mode="--auto-mode" in rest),
+        "sync": lambda: cmd_sync(rest),
         "run": lambda: cmd_run(rest),
     }
     if cmd not in table:

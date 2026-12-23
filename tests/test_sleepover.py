@@ -92,9 +92,12 @@ class TestInstall(Base):
         cfg = load(self.kit("config.json"))
         self.assertEqual(cfg["chain_statusline"], "echo mine")
         self.assertTrue(os.path.exists(os.path.join(self.claude, "settings.json.before-sleepover")))
-        skill = read(os.path.join(self.claude, "skills", "sleepover", "SKILL.md"))
-        self.assertNotIn("{{SLEEPOVER}}", skill)
-        self.assertIn("disable-model-invocation: true", skill)
+        for name in ("sleepover", "handoff", "devices"):
+            skill = read(os.path.join(self.claude, "skills", name, "SKILL.md"))
+            self.assertNotIn("{{SLEEPOVER}}", skill)
+        self.assertIn("disable-model-invocation: true", read(os.path.join(self.claude, "skills", "sleepover", "SKILL.md")))
+        self.assertIn("disable-model-invocation: true", read(os.path.join(self.claude, "skills", "devices", "SKILL.md")))
+        self.assertNotIn("permissions", s)
 
     def test_install_twice_adds_hooks_once(self):
         self.run_cmd("install", "--yes")
@@ -130,7 +133,18 @@ class TestInstall(Base):
         self.assertNotIn("sleepover", json.dumps(s))
         self.assertIn("echo keep", json.dumps(s))
         self.assertFalse(os.path.exists(self.kit()))
-        self.assertFalse(os.path.exists(os.path.join(self.claude, "skills", "sleepover")))
+        for name in ("sleepover", "handoff", "devices"):
+            self.assertFalse(os.path.exists(os.path.join(self.claude, "skills", name)))
+
+    def test_auto_mode_is_opt_in_and_undone_on_uninstall(self):
+        with open(os.path.join(self.claude, "settings.json"), "w") as f:
+            json.dump({"permissions": {"defaultMode": "acceptEdits", "allow": ["Bash(ls)"]}}, f)
+        r = self.run_cmd("install", "--yes", "--auto-mode")
+        self.assertIn('defaultMode to "auto"', r.stdout)
+        self.assertEqual(load(os.path.join(self.claude, "settings.json"))["permissions"]["defaultMode"], "auto")
+        self.run_cmd("uninstall")
+        perms = load(os.path.join(self.claude, "settings.json"))["permissions"]
+        self.assertEqual(perms, {"defaultMode": "acceptEdits", "allow": ["Bash(ls)"]})
 
 
 class TestStatusLine(Base):
@@ -144,6 +158,19 @@ class TestStatusLine(Base):
         self.assertIn("week 41%", r.stdout)
         saved = load(self.kit("usage.json"))
         self.assertEqual(saved["seven_day"]["used_percentage"], 41.2)
+
+    def test_redraw_with_same_numbers_does_not_look_fresh(self):
+        payload = json.dumps({"rate_limits": {"seven_day": {"used_percentage": 50, "resets_at": 4102444800}}})
+        self.run_cmd("statusline", stdin=payload)
+        data = load(self.kit("usage.json"))
+        data["saved_at"] -= 3600
+        with open(self.kit("usage.json"), "w") as f:
+            json.dump(data, f)
+        self.run_cmd("statusline", stdin=payload)
+        self.assertLess(load(self.kit("usage.json"))["saved_at"], time.time() - 3000)
+        moved = json.dumps({"rate_limits": {"seven_day": {"used_percentage": 51, "resets_at": 4102444800}}})
+        self.run_cmd("statusline", stdin=moved)
+        self.assertGreater(load(self.kit("usage.json"))["saved_at"], time.time() - 60)
 
     def test_no_rate_limits_still_prints(self):
         r = self.run_cmd("statusline", stdin=json.dumps({"cwd": self.project}))
@@ -203,8 +230,30 @@ class TestHooks(Base):
 
     def test_old_numbers_are_ignored(self):
         self.go_away()
-        self.save_usage(week=99, age=4 * 3600)
+        self.save_usage(week=99, age=31 * 60)
         self.assertIsNone(self.pretool())
+
+    def save_context(self, session, percent):
+        os.makedirs(self.kit("state"), exist_ok=True)
+        with open(self.kit("state", session + ".context"), "w") as f:
+            json.dump({"percent": percent, "saved_at": time.time()}, f)
+
+    def test_handoff_hint_once_when_present(self):
+        self.save_context("s9", 72)
+        out = self.pretool(session="s9")
+        self.assertIn("/handoff", out["hookSpecificOutput"]["additionalContext"])
+        self.assertIsNone(self.pretool(session="s9"))
+
+    def test_no_handoff_hint_while_away_or_below_line(self):
+        self.save_context("s7", 40)
+        self.assertIsNone(self.pretool(session="s7"))
+        self.go_away()
+        self.save_context("s8", 90)
+        self.assertIsNone(self.pretool(session="s8"))
+
+    def test_statusline_saves_context_per_session(self):
+        self.run_cmd("statusline", stdin=json.dumps({"session_id": "abc", "context_window": {"used_percentage": 64}}))
+        self.assertEqual(load(self.kit("state", "abc.context"))["percent"], 64)
 
     def test_window_that_already_reset_counts_as_zero(self):
         self.go_away()
@@ -246,6 +295,66 @@ class TestHooks(Base):
         self.assertEqual(r.returncode, 0)
 
 
+class TestSync(Base):
+    def write(self, path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def test_init_copies_setup_but_not_own_skills(self):
+        self.write(os.path.join(self.claude, "CLAUDE.md"), "be brief")
+        self.write(os.path.join(self.claude, "skills", "deploy", "SKILL.md"), "deploy skill")
+        self.write(os.path.join(self.claude, "skills", "sleepover", "SKILL.md"), "machine path")
+        self.write(os.path.join(self.claude, "settings.json"), "{}")
+        shared = os.path.join(self.tmp, "shared")
+        r = self.run_cmd("sync", "init", shared)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read(os.path.join(shared, "CLAUDE.md")), "be brief")
+        self.assertTrue(os.path.exists(os.path.join(shared, "skills", "deploy", "SKILL.md")))
+        self.assertFalse(os.path.exists(os.path.join(shared, "skills", "sleepover")))
+        self.assertFalse(os.path.exists(os.path.join(shared, "settings.json")))
+        self.assertEqual(load(self.kit("config.json"))["sync_folder"], shared)
+
+    def test_init_refuses_a_folder_with_files(self):
+        shared = os.path.join(self.tmp, "full")
+        self.write(os.path.join(shared, "notes.txt"), "x")
+        r = self.run_cmd("sync", "init", shared)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_apply_adds_updates_with_backup_and_never_deletes(self):
+        shared = os.path.join(self.tmp, "shared")
+        self.write(os.path.join(shared, "CLAUDE.md"), "new rules")
+        self.write(os.path.join(shared, "skills", "deploy", "SKILL.md"), "v2")
+        self.write(os.path.join(shared, "skills", "handoff", "SKILL.md"), "should be skipped")
+        self.write(os.path.join(self.claude, "CLAUDE.md"), "old rules")
+        self.write(os.path.join(self.claude, "skills", "mine", "SKILL.md"), "keep me")
+        self.write(os.path.join(self.claude, "settings.json"), '{"model": "x"}')
+        dry = self.run_cmd("sync", shared, "--dry-run")
+        self.assertIn("1 new, 1 updated", dry.stdout)
+        self.assertEqual(read(os.path.join(self.claude, "CLAUDE.md")), "old rules")
+        r = self.run_cmd("sync", shared)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read(os.path.join(self.claude, "CLAUDE.md")), "new rules")
+        self.assertEqual(read(os.path.join(self.claude, "skills", "deploy", "SKILL.md")), "v2")
+        self.assertEqual(read(os.path.join(self.claude, "skills", "mine", "SKILL.md")), "keep me")
+        self.assertFalse(os.path.exists(os.path.join(self.claude, "skills", "handoff")))
+        self.assertEqual(read(os.path.join(self.claude, "settings.json")), '{"model": "x"}')
+        backups = self.kit("sync-backups")
+        stamp = os.listdir(backups)[0]
+        self.assertEqual(read(os.path.join(backups, stamp, "CLAUDE.md")), "old rules")
+        again = self.run_cmd("sync")
+        self.assertIn("0 new, 0 updated", again.stdout)
+
+    def test_sync_on_start_runs_from_the_session_hook(self):
+        shared = os.path.join(self.tmp, "shared")
+        self.write(os.path.join(shared, "CLAUDE.md"), "from shared")
+        os.makedirs(self.kit(), exist_ok=True)
+        with open(self.kit("config.json"), "w") as f:
+            json.dump({"sync_folder": shared, "sync_on_start": True}, f)
+        self.run_cmd("hook-session", stdin=json.dumps({"cwd": self.project, "source": "startup"}))
+        self.assertEqual(read(os.path.join(self.claude, "CLAUDE.md")), "from shared")
+
+
 class TestProject(Base):
     def test_init_is_idempotent_and_keeps_claude_md(self):
         with open(os.path.join(self.project, "CLAUDE.md"), "w") as f:
@@ -279,7 +388,7 @@ class TestProject(Base):
         r = self.run_cmd("run", "--reserve", "tests pass", env={"PATH": bindir + os.pathsep + "/usr/bin:/bin"})
         self.assertEqual(r.returncode, 0, r.stderr)
         logs = os.path.join(self.project, ".claude", "sleepover", "logs")
-        out = open(os.path.join(logs, os.listdir(logs)[0])).read()
+        out = read(os.path.join(logs, os.listdir(logs)[0]))
         self.assertIn("SLEEPOVER_AWAY=1", out)
         self.assertIn("SLEEPOVER_RESERVE=1", out)
         self.assertIn("CLAUDE_CODE_RETRY_WATCHDOG=1", out)
